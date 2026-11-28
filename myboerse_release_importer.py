@@ -23,13 +23,14 @@ from __future__ import annotations
 import os
 import sys
 import time
+import math
 import random
 import argparse, hashlib, json, logging, re, sys
 from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Sequence
-from urllib.parse import urlparse
+from urllib.parse import urlencode, urlparse
 import sqlite3
 from collections.abc import Iterable, Iterator
 
@@ -563,9 +564,53 @@ class PyLoadImportSession:
         LOG.info("Skipping %s: already in pyLoad as %s", package, existing)
         return True
 
+    def _add_package_request(self, callback, *, name, links, dest):
+        from PySide6.QtCore import QUrl
+        from PySide6.QtNetwork import QNetworkRequest
+
+        # The shared client discards HTTP status and body when a request fails.
+        request = QNetworkRequest(QUrl(f"{self.client.base_url}/api/add_package"))
+        request.setHeader(
+            QNetworkRequest.ContentTypeHeader, "application/x-www-form-urlencoded"
+        )
+        if self.client.session_cookie:
+            request.setRawHeader(b"Cookie", self.client.session_cookie.encode())
+        params = {"name": name, "links": links, "dest": dest}
+        if self.client.csrf_token:
+            params["csrf_token"] = self.client.csrf_token
+        reply = self.client.manager.post(request, urlencode(params).encode())
+
+        def receive():
+            try:
+                status = reply.attribute(QNetworkRequest.HttpStatusCodeAttribute)
+                callback((status, reply.error(), bytes(reply.readAll())))
+            finally:
+                reply.deleteLater()
+
+        reply.finished.connect(receive)
+
     def add_package(self, name: str, links: list[str], password: str | None) -> str:
-        # The shared client form-encodes POST parameters. pyLoad parses them as literals.
-        package_id = self.request(self.client.add_package, name=repr(name), links=repr(links), dest=0)
+        from PySide6.QtNetwork import QNetworkReply
+
+        # pyLoad parses the form parameters as Python literals.
+        while True:
+            status, error, body = self.request(
+                self._add_package_request, name=repr(name), links=repr(links), dest=0
+            )
+            if status != 429:
+                break
+            try:
+                delay = float(json.loads(body)["retry_after"])
+            except (ValueError, TypeError, KeyError, OverflowError):
+                delay = 1
+            if not math.isfinite(delay) or delay <= 0:
+                delay = 1
+            LOG.info("pyLoad rate-limited add_package. Retrying in %g seconds", delay)
+            time.sleep(delay)
+
+        if error != QNetworkReply.NoError:
+            raise RuntimeError(f"add_package failed ({error.name})")
+        package_id = json.loads(body)
         if type(package_id) is not int or package_id < 0:
             raise RuntimeError(f"Unexpected response from add_package: {package_id!r}")
         self.packages[normalize_package_name(name)] = name
