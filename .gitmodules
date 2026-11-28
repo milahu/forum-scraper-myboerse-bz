@@ -1,3 +1,6 @@
 [submodule "src/filecrypt-scraper-camoufox"]
 	path = src/filecrypt-scraper-camoufox
 	url = https://github.com/milahu/filecrypt-scraper-camoufox
+[submodule "src/pyload-qt"]
+	path = src/pyload-qt
+	url = https://github.com/milahu/pyload-qt
