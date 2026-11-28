@@ -33,7 +33,6 @@ from urllib.parse import urlparse
 import sqlite3
 from collections.abc import Iterable, Iterator
 
-import requests
 from bs4 import BeautifulSoup, Tag
 from guessit import guessit
 
@@ -42,6 +41,8 @@ from rapidfuzz import fuzz, process
 
 sys.path.insert(0, os.path.dirname(__file__) + "/src/filecrypt-scraper-camoufox/src")
 from filecrypt_scraper import decrypt_packages, unique
+
+sys.path.insert(0, str(Path(__file__).resolve().parent / "src/pyload-qt/src"))
 
 beautifulsoup_html_parser = "html.parser"
 import lxml
@@ -492,24 +493,91 @@ def append_history(path: Path, release: Release, response: str) -> None:
         f.write(json.dumps(record, ensure_ascii=False) + "\n")
         f.flush()
 
-def submit_links_to_pyload(links: Sequence[str], package: str, *, base_url: str = "http://localhost:9666",
-                           passwords: str | None = None, timeout: float = 60) -> str:
-    clean_links = [x.strip() for x in links if x and x.strip()]
-    if not clean_links: raise ValueError("links must contain at least one URL")
-    data = {"urls": "\n".join(clean_links), "package": package.strip()}
-    if passwords: data["passwords"] = passwords
-    print(f"adding links to pyload: N={len(links)}")
-    # adding links to pyload: N=651
-    # pyload  addon ClickNLoad: Connection from 127.0.0.1:58136
-    # pyload  Added package Akte.X.S01-S11.COMPLETE.GERMAN.AC3.720p.BluRay.x265-w00t (t1267794) containing 651 links
-    # FIXME requests.post throws ConnectionError on too many links
-    timeout=(5, 120) # 5 seconds is the connection timeout and 120 seconds is the read timeout
-    response = requests.post(base_url.rstrip("/") + "/flash/add", data=data, timeout=timeout)
-    response.raise_for_status()
-    body = response.text.strip()
-    if body.startswith("failed"): raise RuntimeError(f"pyLoad rejected the links: {body}")
-    return body
+def normalize_package_name(name: str) -> str:
+    name = unicodedata.normalize("NFC", name).casefold().strip()
+    name = re.sub(r"^(?:\[[^\[\]]+\]\s+)+", "", name)
+    name = re.sub(r"\s+\(t[0-9]+\)$", "", name)
+    name = re.sub(r"\s+\((?:ungekürzt\)|un)$", "", name)
+    return " ".join(name.split())
 
+
+class PyLoadImportSession:
+    def __init__(self, base_url: str, timeout: float):
+        from PySide6.QtCore import QCoreApplication
+        from pyload_qt.pyload_client import PyLoadClient
+
+        self.app = QCoreApplication.instance() or QCoreApplication([sys.argv[0]])
+        self.client = PyLoadClient()
+        self.client.base_url = base_url.rstrip("/")
+        self.timeout = timeout
+        self.skipped_duplicates = 0
+
+        if not self.request(self.client._get_csrf_token):
+            raise RuntimeError("Could not get a pyLoad CSRF token")
+        if self.request(
+            self.client.login,
+            username=os.environ.get("PYLOAD_USERNAME", "pyload"),
+            password=os.environ.get("PYLOAD_PASSWORD", "pyload"),
+        ) is not True:
+            raise RuntimeError("Could not log in to pyLoad")
+
+        self.packages: dict[str, str] = {}
+        for method in (self.client.get_queue, self.client.get_collector):
+            packages = self.request(method)
+            if not isinstance(packages, list):
+                raise RuntimeError(f"Unexpected response from {method.__name__}")
+            for package in packages:
+                self.packages.setdefault(normalize_package_name(package["name"]), package["name"])
+
+    def request(self, method, **kwargs):
+        from PySide6.QtCore import QEventLoop, QTimer
+        from PySide6.QtNetwork import QNetworkReply
+
+        loop = QEventLoop()
+        result = []
+
+        def receive(data):
+            result.append(data)
+            loop.quit()
+
+        timer = QTimer()
+        timer.setSingleShot(True)
+        timer.timeout.connect(loop.quit)
+        timer.start(int(self.timeout * 1000))
+        method(receive, **kwargs)
+        if not result:
+            loop.exec()
+        timer.stop()
+
+        if not result:
+            raise RuntimeError(f"{method.__name__} timed out")
+        if isinstance(result[0], QNetworkReply.NetworkError):
+            raise RuntimeError(f"{method.__name__} failed ({result[0].name})")
+        return result[0]
+
+    def has_duplicate(self, package: str) -> bool:
+        existing = self.packages.get(normalize_package_name(package))
+        if existing is None:
+            return False
+        self.skipped_duplicates += 1
+        LOG.info("Skipping %s: already in pyLoad as %s", package, existing)
+        return True
+
+    def add_package(self, name: str, links: list[str], password: str | None) -> str:
+        # The shared client form-encodes POST parameters. pyLoad parses them as literals.
+        package_id = self.request(self.client.add_package, name=repr(name), links=repr(links), dest=0)
+        if type(package_id) is not int or package_id < 0:
+            raise RuntimeError(f"Unexpected response from add_package: {package_id!r}")
+        self.packages[normalize_package_name(name)] = name
+        if password:
+            result = self.request(
+                self.client.set_package_data,
+                package_id=package_id,
+                data=repr({"password": password}),
+            )
+            if result is not None:
+                raise RuntimeError(f"Could not set the password on pyLoad package {package_id}")
+        return str(package_id)
 
 
 @dataclass(frozen=True)
@@ -877,10 +945,14 @@ def cache_decrypted_urls(
 def submit_resolved_release(
         release: Release,
         urls: list[str],
+        pyload: PyLoadImportSession,
         args,
         history_path: Path,
         history: dict,
     ) -> None:
+    if pyload.has_duplicate(release.package_name):
+        return
+
     urls = [url for url in unique(urls) if is_rapidgator_download(url)]
 
     if not urls:
@@ -888,13 +960,7 @@ def submit_resolved_release(
             f"No Rapidgator download links for {release.title}"
         )
 
-    response = submit_links_to_pyload(
-        urls,
-        release.package_name,
-        base_url=args.pyload_url,
-        passwords=args.passwords,
-        timeout=args.timeout,
-    )
+    response = pyload.add_package(release.package_name, urls, args.passwords)
 
     append_history(history_path, release, response)
     history[release.key] = {
@@ -911,6 +977,7 @@ def submit_resolved_release(
 
 def process_releases(
         releases: list[Release],
+        pyload: PyLoadImportSession,
         args,
         history_path: Path,
         history: dict,
@@ -937,7 +1004,8 @@ def process_releases(
             if release.key in history or release.key in states:
                 continue
 
-            # print(f"release {release}"); sys.exit() # debug
+            if pyload.has_duplicate(release.package_name):
+                continue
 
             state = {
                 "release": release,
@@ -978,6 +1046,7 @@ def process_releases(
                 submit_resolved_release(
                     state["release"],
                     state["urls"],
+                    pyload,
                     args,
                     history_path,
                     history,
@@ -1056,6 +1125,7 @@ def process_releases(
                     submit_resolved_release(
                         state["release"],
                         state["urls"],
+                        pyload,
                         args,
                         history_path,
                         history,
@@ -1086,7 +1156,11 @@ def main() -> int:
         help="Read archived thread HTML from this domain's subdirectory under --archive",
     )
     p.add_argument("--history", default="pyload_added.jsonl", help="JSONL history of successful submissions")
-    p.add_argument("--pyload-url", default="http://localhost:9666")
+    p.add_argument(
+        "--pyload-url",
+        default="http://localhost:8000",
+        help="pyLoad Web UI URL. Set credentials via PYLOAD_USERNAME and PYLOAD_PASSWORD.",
+    )
     p.add_argument(
         "--first-post-links",
         action="store_true",
@@ -1208,26 +1282,24 @@ def main() -> int:
     for r in pending: LOG.info("Candidate: %s | GuessIt=%s | links=%s", r.title, r.guessit, ", ".join(r.download_links))
     if args.dry_run:
         LOG.info("Dry run: nothing submitted."); return 0
-    r'''
-    # Stage 4: one pyLoad package per release, log after handler accepts it.
-    for r in pending:
-        try:
-            response = submit_links_to_pyload(r.filecrypt_links, r.package_name, base_url=args.pyload_url,
-                                               passwords=args.passwords, timeout=args.timeout)
-        except Exception:
-            LOG.exception("Failed to submit %r; it will be retried next run.", r.title); continue
-        append_history(history_path, r, response)
-        LOG.info("Added to pyLoad: %s", r.title)
-    return 0
-    '''
-    # Stage 4: decrypt Filecrypt containers (with SQLite caching)
-    # and submit resolved releases to pyLoad.
+    if not pending:
+        LOG.info("pyLoad duplicate filter: skipped 0 releases (no pending releases).")
+        return 0
+
+    try:
+        pyload = PyLoadImportSession(args.pyload_url, args.timeout)
+    except (ImportError, RuntimeError, KeyError, TypeError) as error:
+        LOG.error("Could not load pyLoad packages: %s", error)
+        return 1
+
     failures = process_releases(
         pending,
+        pyload,
         args,
         history_path,
         history,
     )
+    LOG.info("pyLoad duplicate filter: releases skipped = %d.", pyload.skipped_duplicates)
     return 1 if failures else 0
 
 if __name__ == "__main__":

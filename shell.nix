@@ -14,8 +14,10 @@ mkShell {
       beautifulsoup4
       rapidfuzz
       guessit
+      pyside6
       nur.repos.milahu.python3.pkgs.camoufox
       cryptography
+      pyside6
     ]))
   ];
 
