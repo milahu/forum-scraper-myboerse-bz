@@ -13,6 +13,7 @@ from tempfile import NamedTemporaryFile
 from urllib.parse import parse_qs, urlencode, urljoin, urlparse, urlsplit
 
 from camoufox.async_api import AsyncCamoufox
+from playwright.async_api import Error as PlaywrightError
 from playwright.async_api import TimeoutError as PlaywrightTimeoutError
 
 BASE_HOST = "myboerse.bz"
@@ -20,6 +21,23 @@ MYGULLY_HOST = "mygully.com"
 MYGULLY_SUBFORUM = re.compile(r"/forum/(\d+)(?:-[^/]+)?/?")
 MYGULLY_LOGOUT = "a[href*='login.php?do=logout']"
 LOG = logging.getLogger("myboerse_scraper")
+
+
+async def goto_with_retry(page, url: str):
+    max_attempts = 3
+    for attempt in range(1, max_attempts + 1):
+        try:
+            return await page.goto(url, wait_until="domcontentloaded", timeout=120_000)
+        except PlaywrightError as exc:
+            retryable = isinstance(exc, PlaywrightTimeoutError) or "NS_BINDING_ABORTED" in str(exc)
+            if not retryable or attempt == max_attempts:
+                raise
+            delay = 2 ** (attempt - 1)
+            LOG.warning(
+                "Navigation to %s failed on attempt %d/%d (%s). Retrying in %d seconds.",
+                url, attempt, max_attempts, str(exc).splitlines()[0], delay,
+            )
+            await asyncio.sleep(delay)
 
 
 def safe_name(value: str) -> str:
@@ -50,7 +68,7 @@ def validate_forum_url(url: str) -> None:
 
 
 async def login_mygully(page, config: dict) -> None:
-    await page.goto(f"https://{MYGULLY_HOST}/", wait_until="domcontentloaded")
+    await goto_with_retry(page, f"https://{MYGULLY_HOST}/")
     logout = page.locator(MYGULLY_LOGOUT).first
     username = page.locator('input[name="vb_login_username"]').first
     await username.or_(logout).first.wait_for(state="visible")
@@ -127,7 +145,7 @@ async def mygully_thread_links(page) -> list[str]:
 
 
 async def login_if_needed(page, config: dict) -> None:
-    await page.goto("https://myboerse.bz/", wait_until="domcontentloaded")
+    await goto_with_retry(page, "https://myboerse.bz/")
     await page.wait_for_timeout(800)
     # A logged-in XenForo header normally has a visitor menu or account link.
     if await page.locator("a[href*='/logout']").count():
@@ -139,7 +157,7 @@ async def login_if_needed(page, config: dict) -> None:
     if not username or not password:
         raise RuntimeError("Config must contain non-empty 'username' and 'password'.")
 
-    await page.goto("https://myboerse.bz/login/", wait_until="domcontentloaded")
+    await goto_with_retry(page, "https://myboerse.bz/login/")
     await page.locator("input[name='login']").first.wait_for(state="visible", timeout=20_000)
     await page.locator("input[name='login']").first.fill(username)
     await page.locator("input[name='password']").first.fill(password)
@@ -168,7 +186,7 @@ async def login_if_needed(page, config: dict) -> None:
 
 
 async def member_search_url(page, member_url: str) -> str:
-    await page.goto(member_url, wait_until="domcontentloaded")
+    await goto_with_retry(page, member_url)
     await page.locator("body").wait_for()
     # Prefer the forum's own link (XenForo search URLs may redirect through a saved search).
     links = page.locator("a[href*='/search/member?'][href*='content=thread']")
@@ -255,7 +273,7 @@ async def scrape_mygully_subforum(page, start_url: str, output: Path, delay: flo
     seen_threads = set()
     while current:
         LOG.info("Subforum page: %s", current)
-        response = await page.goto(current, wait_until="domcontentloaded")
+        response = await goto_with_retry(page, current)
         if not response or not response.ok or urlsplit(page.url).hostname != MYGULLY_HOST:
             raise RuntimeError(f"Could not open MyGully listing {current}")
         if mygully_page_number(page.url) != mygully_page_number(current):
@@ -276,7 +294,7 @@ async def scrape_mygully_subforum(page, start_url: str, output: Path, delay: flo
                 skipped += 1
                 continue
             LOG.info("Downloading thread %s: %s", thread_id, thread_url)
-            response = await page.goto(thread_url, wait_until="domcontentloaded")
+            response = await goto_with_retry(page, thread_url)
             if (
                 not response
                 or not response.ok
@@ -305,7 +323,7 @@ async def scrape_member(page, member_url: str, output: Path, delay: float) -> No
     while current and current not in seen_search_pages:
         seen_search_pages.add(current)
         LOG.info("Search page: %s", current)
-        await page.goto(current, wait_until="domcontentloaded")
+        await goto_with_retry(page, current)
         await page.locator("body").wait_for()
         # If the forum's search endpoint redirects, page.url is the canonical result page.
         current = page.url
@@ -329,7 +347,7 @@ async def scrape_member(page, member_url: str, output: Path, delay: float) -> No
                 continue
 
             LOG.info("Downloading thread %s: %s", tid, thread_url)
-            await page.goto(thread_url, wait_until="domcontentloaded")
+            await goto_with_retry(page, thread_url)
             await page.locator("body").wait_for()
             # Detect obvious auth/challenge redirects rather than caching the wrong page.
             final_url = page.url
@@ -345,7 +363,7 @@ async def scrape_member(page, member_url: str, output: Path, delay: float) -> No
 
         # We are currently on the last thread page, so navigate back to the search page
         # before checking its pagination.
-        await page.goto(current, wait_until="domcontentloaded")
+        await goto_with_retry(page, current)
         next_url = await find_next_page(page)
         if not next_url or next_url in seen_search_pages:
             break
